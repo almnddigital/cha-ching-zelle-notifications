@@ -83,6 +83,13 @@ def _on_payment(
         _app.after(0, lambda: notify.show_popup(_app, payer, amount))
 
 
+def _on_unclaimed(name, amount, recipient=None):
+    logging.info("Unclaimed Zelle payment reported")
+    notify.announce_unclaimed(name, amount)
+    if _app:
+        _app.after(0, lambda: notify.show_unclaimed_popup(_app, name, amount, recipient))
+
+
 def _on_status(status):
     logging.info(f"STATUS: {status}")
     if _tray:
@@ -108,6 +115,7 @@ def _start_monitoring(gmail, app_password, business_name=""):
         app_password=app_password,
         on_payment=_on_payment,
         on_status=_on_status,
+        on_unclaimed=_on_unclaimed,
     )
     _monitor.start()
 

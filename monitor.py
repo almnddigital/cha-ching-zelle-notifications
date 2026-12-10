@@ -49,10 +49,11 @@ SUBJECT_PATTERNS = [
 EMAIL_VALUE = r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}"
 PHONE_VALUE = r"(?:\+?1[\s().-]*)?(?:\(\d{3}\)|\d{3})[\s.-]*\d{3}[\s.-]*\d{4}"
 NAME_VALUE = r"[A-Z][A-Z0-9&'’.\-]*(?:\s+[A-Z0-9][A-Z0-9&'’.\-]*){0,5}"
+BANNER_NAME_VALUE = r"[^\W_][^:;$|<>{}]{0,100}?"
 
 BODY_NAME_PATTERNS = [
     re.compile(
-        rf"\bzelle\s*(?:®)?\s*payment\s+({NAME_VALUE})\s+sent you money",
+        rf"\bzelle\s*(?:®)?\s*payment\s+({BANNER_NAME_VALUE})\s+sent you money",
         re.IGNORECASE,
     ),
     re.compile(rf"(?<![@.\w])({NAME_VALUE})\s+sent you money", re.IGNORECASE),
@@ -87,6 +88,10 @@ BODY_AMOUNT_PATTERNS = [
 ZELLE_MARKER_PATTERN = re.compile(r"\bzelle(?:®)?\b", re.IGNORECASE)
 BODY_PAYMENT_EVENT_PATTERNS = [
     re.compile(
+        rf"\bzelle\s*(?:®)?\s*payment\s+{BANNER_NAME_VALUE}\s+sent you money",
+        re.IGNORECASE,
+    ),
+    re.compile(
         rf"(?:{NAME_VALUE}|{EMAIL_VALUE}|{PHONE_VALUE})\s+sent you(?: money|\s+\$)",
         re.IGNORECASE,
     ),
@@ -99,6 +104,12 @@ BODY_PAYMENT_EVENT_PATTERNS = [
         re.IGNORECASE,
     ),
 ]
+UNCLAIMED_PATTERN = re.compile(r"\benroll\s+(?:to\s+receive|using\s+this)\b", re.IGNORECASE)
+UNCLAIMED_RECIPIENT_PATTERN = re.compile(
+    rf"enroll\s+using\s+this\s+(?:email address|(?:u\.s\.\s+)?(?:mobile|phone)(?:\s+number)?)\s*:?\s*"
+    rf"({EMAIL_VALUE}|{PHONE_VALUE})",
+    re.IGNORECASE,
+)
 BACKFILL_YEARS = {"1 year": 1, "2 years": 2}
 BACKFILL_RETRIES = 3
 IMAP_RETRY_ERRORS = (imaplib.IMAP4.abort, OSError, socket.timeout)
@@ -128,8 +139,21 @@ def _is_candidate(subject, domain):
     return _trusted_sender(domain) or bool(ZELLE_MARKER_PATTERN.search(subject))
 
 
+def _is_unclaimed(subject, domain, body_text):
+    return _is_zelle(subject, domain, body_text) and bool(
+        UNCLAIMED_PATTERN.search(body_text)
+    )
+
+
+def _unclaimed_recipient(body_text):
+    m = UNCLAIMED_RECIPIENT_PATTERN.search(body_text)
+    return m.group(1) if m else None
+
+
 def _is_valid_payment(subject, domain, body_text, amount):
     if not amount or not _is_zelle(subject, domain, body_text):
+        return False
+    if _is_unclaimed(subject, domain, body_text):
         return False
     _, subject_amount = _parse_subject(subject)
     return bool(
@@ -378,11 +402,12 @@ def _cursor_last_uid(cursor, gmail, uid_validity):
 
 
 class Monitor:
-    def __init__(self, gmail, app_password, on_payment, on_status):
+    def __init__(self, gmail, app_password, on_payment, on_status, on_unclaimed=None):
         self.gmail = gmail
         self.app_password = app_password
         self.on_payment = on_payment
         self.on_status = on_status
+        self.on_unclaimed = on_unclaimed
         self._stop_event = threading.Event()
         self._thread = None
         self._client = None
@@ -424,12 +449,15 @@ class Monitor:
         if not _is_candidate(subject, domain):
             return
 
-        name, amount, body_text, payer_email, payer_phone = _parse_envelope(env)
-        if not amount or not _is_zelle(subject, domain, body_text):
-            body_data = client.fetch([uid], ["BODY[]"])
-            raw = body_data[uid].get(b"BODY[]")
-            name, amount, body_text, payer_email, payer_phone = _parse_envelope(env, raw)
-            domain = _authenticated_original_sender_domain(raw) or domain
+        body_data = client.fetch([uid], ["BODY[]"])
+        raw = body_data[uid].get(b"BODY[]")
+        name, amount, body_text, payer_email, payer_phone = _parse_envelope(env, raw)
+        domain = _authenticated_original_sender_domain(raw) or domain
+        if _is_unclaimed(subject, domain, body_text):
+            logging.info("UID %s: unclaimed Zelle payment", uid)
+            if self.on_unclaimed:
+                self.on_unclaimed(name, amount, _unclaimed_recipient(body_text))
+            return
         if not _is_valid_payment(subject, domain, body_text, amount):
             logging.info("UID %s: rejected bank notification", uid)
             return
@@ -564,15 +592,13 @@ def fetch_historical_payments(
                 if not _is_candidate(subject, domain):
                     continue
 
-                name, amount, body_text, payer_email, payer_phone = _parse_envelope(env)
-                if not amount or not _is_zelle(subject, domain, body_text):
-                    body_data = retry(
-                        lambda: client.fetch([uid], ["BODY[]"]),
-                        f"body uid {uid}",
-                    )
-                    raw = body_data[uid].get(b"BODY[]")
-                    name, amount, body_text, payer_email, payer_phone = _parse_envelope(env, raw)
-                    domain = _authenticated_original_sender_domain(raw) or domain
+                body_data = retry(
+                    lambda: client.fetch([uid], ["BODY[]"]),
+                    f"body uid {uid}",
+                )
+                raw = body_data[uid].get(b"BODY[]")
+                name, amount, body_text, payer_email, payer_phone = _parse_envelope(env, raw)
+                domain = _authenticated_original_sender_domain(raw) or domain
                 if not _is_valid_payment(subject, domain, body_text, amount):
                     continue
                 payer_email = _exclude_notification_email(payer_email, env, gmail)

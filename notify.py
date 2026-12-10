@@ -56,7 +56,49 @@ def announce(name, amount):
     threading.Thread(target=_run, daemon=True).start()
 
 
+def announce_unclaimed(name, amount):
+    payer = name or "A customer"
+    payment = f"a Zelle payment of {amount}" if amount else "a Zelle payment"
+    text = (
+        f"Attention. {payer} sent {payment}, but we have not received it. "
+        "They likely sent it to the wrong email address."
+    )
+
+    def _run():
+        winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS)
+        _speak(text)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def show_popup(master, name, amount):
+    if name and amount:
+        detail = f"{amount}  from  {name}"
+    elif amount:
+        detail = amount
+    else:
+        detail = "Payment confirmed"
+    _show_stacked_popup(
+        master, "Zelle Payment Received", detail, "#16a34a", "#15803d", "#22c55e"
+    )
+
+
+def show_unclaimed_popup(master, name, amount, recipient):
+    detail = f"{amount or 'Zelle payment'}  from  {name or 'a customer'}"
+    sent_to = f"Sent to: {recipient}\n" if recipient else ""
+    _show_stacked_popup(
+        master,
+        "Zelle NOT Received",
+        detail,
+        "#d97706",
+        "#b45309",
+        "#f59e0b",
+        note=f"{sent_to}The customer likely used the wrong email address. "
+        "Do not mark this as paid.",
+    )
+
+
+def _show_stacked_popup(master, title, detail, color, hover_color, detail_color, note=None):
     """Show a persistent bottom-right popup that stacks above previous ones."""
     popup = ctk.CTkToplevel(master)
     popup.title("")
@@ -67,28 +109,30 @@ def show_popup(master, name, amount):
     sw = master.winfo_screenwidth()
     sh = master.winfo_screenheight()
 
-    ctk.CTkFrame(popup, fg_color="#16a34a", height=8, corner_radius=0).pack(fill="x")
+    ctk.CTkFrame(popup, fg_color=color, height=8, corner_radius=0).pack(fill="x")
     ctk.CTkLabel(
         popup,
-        text="Zelle Payment Received",
+        text=title,
         font=ctk.CTkFont(size=15, weight="bold"),
     ).pack(pady=(16, 4))
-
-    if name and amount:
-        detail = f"{amount}  from  {name}"
-    elif amount:
-        detail = amount
-    else:
-        detail = "Payment confirmed"
 
     ctk.CTkLabel(
         popup,
         text=detail,
         font=ctk.CTkFont(size=17, weight="bold"),
-        text_color="#22c55e",
+        text_color=detail_color,
         wraplength=300,
         justify="center",
     ).pack(pady=(0, 16), padx=20)
+
+    if note:
+        ctk.CTkLabel(
+            popup,
+            text=note,
+            font=ctk.CTkFont(size=14),
+            wraplength=300,
+            justify="center",
+        ).pack(pady=(0, 16), padx=20)
 
     info = {"height": 0}
 
@@ -101,8 +145,8 @@ def show_popup(master, name, amount):
         text="TAP TO DISMISS",
         height=50,
         font=ctk.CTkFont(size=14, weight="bold"),
-        fg_color="#16a34a",
-        hover_color="#15803d",
+        fg_color=color,
+        hover_color=hover_color,
         command=on_dismiss,
     ).pack(fill="x", padx=20, pady=(0, 20))
 

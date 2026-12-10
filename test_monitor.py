@@ -73,6 +73,7 @@ class FakeIMAPClient:
             return {uid: {b"ENVELOPE": envelopes[uid]} for uid in uids}
         if fields == ["BODY[]"]:
             bodies = {
+                1: b"Received $45.00 from Maria Lopez with Zelle",
                 3: b"Maria Lopez sent you money with Zelle. Amount $30.00",
                 4: b"Your payment due is $300.00. Use Zelle to send money securely.",
             }
@@ -92,6 +93,101 @@ class RetryingIMAPClient(FakeIMAPClient):
             RetryingIMAPClient.failures_remaining -= 1
             raise monitor.imaplib.IMAP4.abort("socket error: EOF")
         return super().fetch(uids, fields)
+
+
+ENROLL_SUBJECT = "JANE DOE sent you $490.25 with Zelle\u00ae\ufe0f"
+ENROLL_BODY = (
+    b"Content-Type: text/html; charset=utf-8\n\n"
+    b"<p>JANE DOE sent you money with Zelle</p><p>You only have <b>14 days left.</b></p>"
+    b"<p>Enroll to receive <b>$490.25</b> from JANE DOE</p><a>ENROLL TO RECEIVE</a>"
+    b"<p>To receive your money, enroll using this email address: "
+    b"<b>helio@example.com</b> Before Dec 21, 2026</p>"
+)
+CHASE_BODY = (
+    b"Content-Type: text/plain\n\n"
+    b"Zelle payment JANE DOE sent you money Here are the details: "
+    b"Amount $490.25 Transaction number 12345"
+)
+
+
+class SingleMessageClient:
+    def __init__(self, subject, host, raw):
+        self.env = FakeEnvelope(
+            subject, host, datetime(2026, 12, 7, 20, 46, tzinfo=timezone.utc)
+        )
+        self.raw = raw
+
+    def fetch(self, uids, fields):
+        if fields == ["ENVELOPE"]:
+            return {uids[0]: {b"ENVELOPE": self.env}}
+        return {uids[0]: {b"BODY[]": self.raw}}
+
+
+class UnclaimedPaymentTests(unittest.TestCase):
+    def process(self, subject, host, raw):
+        payments, unclaimed = [], []
+        watcher = monitor.Monitor(
+            "store@example.com",
+            "password",
+            on_payment=lambda *args: payments.append(args),
+            on_status=lambda status: None,
+            on_unclaimed=lambda *args: unclaimed.append(args),
+        )
+        watcher._process_uid(SingleMessageClient(subject, host, raw), 7, 42)
+        return payments, unclaimed
+
+    def test_enroll_email_alerts_as_unclaimed_not_paid(self):
+        payments, unclaimed = self.process(ENROLL_SUBJECT, "zellepay.com", ENROLL_BODY)
+
+        self.assertEqual(payments, [])
+        self.assertEqual(unclaimed, [("JANE DOE", "$490.25", "helio@example.com")])
+
+    def test_real_chase_payment_still_announces(self):
+        payments, unclaimed = self.process(
+            "You received money with Zelle\u00ae", "chase.com", CHASE_BODY
+        )
+
+        self.assertEqual(unclaimed, [])
+        self.assertEqual(payments[0][:2], ("JANE DOE", "$490.25"))
+
+    def test_payer_names_with_punctuation_or_accents_still_announce(self):
+        for payer, expected in (
+            ("ACME FAMILY REVOCABLE TRUST DATED AUGUST 16,", "ACME FAMILY REVOCABLE TRUST DATED AUGUST 16"),
+            ("SMITH, JANE", "SMITH, JANE"),
+            ("JOS\u00c9 NU\u00d1EZ", "JOS\u00c9 NU\u00d1EZ"),
+            ("BOB & SUE (JOINT)", "BOB & SUE (JOINT)"),
+        ):
+            raw = (
+                "Content-Type: text/plain; charset=utf-8\n\n"
+                f"Zelle \u00ae payment {payer} sent you money Here are the details: "
+                "Amount $199.80 Transaction number 12345"
+            ).encode()
+            payments, _ = self.process("You received money with Zelle\u00ae", "chase.com", raw)
+            self.assertEqual([p[:2] for p in payments], [(expected, "$199.80")])
+
+    def test_forwarded_or_spoofed_enroll_email_is_ignored(self):
+        for host in ("voguecleaners.co", "fakezellepay.com"):
+            payments, unclaimed = self.process("Fwd: " + ENROLL_SUBJECT, host, ENROLL_BODY)
+            self.assertEqual((payments, unclaimed), ([], []))
+
+    def test_enroll_email_is_excluded_from_history_rebuild(self):
+        class Client(FakeIMAPClient):
+            def search(self, criteria):
+                return [7]
+
+            def fetch(self, uids, fields):
+                return SingleMessageClient(
+                    ENROLL_SUBJECT, "zellepay.com", ENROLL_BODY
+                ).fetch(uids, fields)
+
+        original_client = monitor.IMAPClient
+        monitor.IMAPClient = Client
+        try:
+            records = monitor.fetch_historical_payments("gmail", "password", "Max")
+        finally:
+            monitor.IMAPClient = original_client
+
+        self.assertEqual(records, [])
 
 
 class MonitorBackfillTests(unittest.TestCase):
